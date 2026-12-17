@@ -164,6 +164,7 @@ jobs:
         shell: bash
         env:
           RELEASE_PRIVATE_KEY: ${{ secrets.GHOSTSCAN_RELEASE_PRIVATE_KEY }}
+          SOURCE_SHA: ${{ needs.build.outputs.source_sha }}
         run: |
           set -euo pipefail
           if [[ -z "${RELEASE_PRIVATE_KEY}" ]]; then

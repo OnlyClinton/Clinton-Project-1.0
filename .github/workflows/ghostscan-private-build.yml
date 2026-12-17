@@ -10,12 +10,17 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-and-publish-private:
-    name: Test and publish APK to the private source repository
+  build:
+    name: Build and encrypt private APK bundle
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    outputs:
+      source_sha: ${{ steps.package.outputs.source_sha }}
     steps:
-      - name: Verify private repository token is configured
+      - name: Checkout public broker configuration
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Verify private source token is configured
         shell: bash
         env:
           PRIVATE_REPO_TOKEN: ${{ secrets.GHOSTSCAN_PRIVATE_REPO_TOKEN }}
@@ -74,14 +79,13 @@ jobs:
             :app:testDebugUnitTest \
             :app:assembleDebug
 
-      - name: Prepare private build evidence
-        id: evidence
+      - name: Package and encrypt private build evidence
+        id: package
         shell: bash
         run: |
           set -euo pipefail
           SOURCE_SHA="$(git -C private-src rev-parse HEAD)"
           SOURCE_REF="feat/ghostscan-autonomous-triage-v1"
-          BUILD_TAG="ghostscan-build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           APK="private-src/05-GHOSTSUITE/GHOSTSCAN/android/app/build/outputs/apk/debug/app-debug.apk"
           TEST_DIR="private-src/05-GHOSTSUITE/GHOSTSCAN/android/app/build/test-results/testDebugUnitTest"
           test -s "$APK"
@@ -116,22 +120,96 @@ jobs:
 
           Source and release assets remain in the private CPX-RESIDENCE-BUILD repository.
           EOF
+          tar -czf build-output/ghostscan-private-bundle.tar.gz -C build-output \
+            ghostscan-debug.apk ghostscan-debug.apk.sha256 \
+            ghostscan-unit-test-results.zip ghostscan-build-provenance.json release-notes.md
+          openssl cms -encrypt -aes-256-gcm \
+            -in build-output/ghostscan-private-bundle.tar.gz \
+            -out build-output/ghostscan-private-bundle.p7m \
+            -outform DER .github/ghostscan-release-public-cert.pem
+          sha256sum build-output/ghostscan-private-bundle.p7m > build-output/ghostscan-private-bundle.p7m.sha256
           echo "source_sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
-          echo "build_tag=$BUILD_TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Publish APK and evidence to private repository release
+      - name: Upload encrypted bundle only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ghostscan-encrypted-private-bundle
+          path: |
+            build-output/ghostscan-private-bundle.p7m
+            build-output/ghostscan-private-bundle.p7m.sha256
+          retention-days: 1
+          if-no-files-found: error
+
+  publish-private:
+    name: Decrypt and publish inside private repository
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout public broker configuration
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Download encrypted build bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ghostscan-encrypted-private-bundle
+          path: encrypted
+
+      - name: Decrypt and validate private bundle
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GHOSTSCAN_PRIVATE_REPO_TOKEN }}
+          RELEASE_PRIVATE_KEY: ${{ secrets.GHOSTSCAN_RELEASE_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          gh release create "${{ steps.evidence.outputs.build_tag }}" \
-            build-output/ghostscan-debug.apk \
-            build-output/ghostscan-debug.apk.sha256 \
-            build-output/ghostscan-unit-test-results.zip \
-            build-output/ghostscan-build-provenance.json \
+          if [[ -z "${RELEASE_PRIVATE_KEY}" ]]; then
+            echo "::error::Configure repository secret GHOSTSCAN_RELEASE_PRIVATE_KEY before running this workflow."
+            exit 1
+          fi
+          printf '%s\n' "$RELEASE_PRIVATE_KEY" > "$RUNNER_TEMP/ghostscan-release-private-key.pem"
+          openssl cms -decrypt -inform DER \
+            -in encrypted/ghostscan-private-bundle.p7m \
+            -recip .github/ghostscan-release-public-cert.pem \
+            -inkey "$RUNNER_TEMP/ghostscan-release-private-key.pem" \
+            -out "$RUNNER_TEMP/ghostscan-private-bundle.tar.gz"
+          mkdir -p release-output
+          tar -tzf "$RUNNER_TEMP/ghostscan-private-bundle.tar.gz" | sort > "$RUNNER_TEMP/archive-files.txt"
+          cat > "$RUNNER_TEMP/expected-files.txt" <<'EOF'
+          ghostscan-build-provenance.json
+          ghostscan-debug.apk
+          ghostscan-debug.apk.sha256
+          ghostscan-unit-test-results.zip
+          release-notes.md
+          EOF
+          diff -u "$RUNNER_TEMP/expected-files.txt" "$RUNNER_TEMP/archive-files.txt"
+          tar --no-same-owner --no-same-permissions \
+            -xzf "$RUNNER_TEMP/ghostscan-private-bundle.tar.gz" -C release-output
+          for file in ghostscan-debug.apk ghostscan-debug.apk.sha256 \
+            ghostscan-unit-test-results.zip ghostscan-build-provenance.json release-notes.md; do
+            test -f "release-output/$file"
+            test ! -L "release-output/$file"
+          done
+          (cd release-output && sha256sum -c ghostscan-debug.apk.sha256)
+
+      - name: Publish APK and evidence to private repository release
+        shell: sh
+        env:
+          GH_TOKEN: ${{ secrets.GHOSTSCAN_PRIVATE_REPO_TOKEN }}
+          SOURCE_SHA: ${{ needs.build.outputs.source_sha }}
+        run: |
+          set -eu
+          case "$SOURCE_SHA" in
+            *[!0-9a-f]*|'') echo "Invalid source commit SHA"; exit 1 ;;
+          esac
+          if [ "${#SOURCE_SHA}" -ne 40 ]; then echo "Invalid source commit SHA length"; exit 1; fi
+          if [ -z "$GH_TOKEN" ]; then echo "Missing private repository release token"; exit 1; fi
+          BUILD_TAG="ghostscan-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          /usr/bin/gh release create "$BUILD_TAG" \
+            release-output/ghostscan-debug.apk \
+            release-output/ghostscan-debug.apk.sha256 \
+            release-output/ghostscan-unit-test-results.zip \
+            release-output/ghostscan-build-provenance.json \
             --repo OnlyClinton/CPX-RESIDENCE-BUILD \
-            --title "GHOSTSCAN verified Android build ${{ steps.evidence.outputs.source_sha }}" \
-            --notes-file build-output/release-notes.md \
+            --title "GHOSTSCAN verified Android build $SOURCE_SHA" \
+            --notes-file release-output/release-notes.md \
             --prerelease \
-            --target "${{ steps.evidence.outputs.source_sha }}"
+            --target "$SOURCE_SHA"

@@ -3,7 +3,8 @@ name: GHOSTSCAN private Android build broker
 on:
   workflow_dispatch:
 
-permissions: {}
+permissions:
+  contents: read
 
 concurrency:
   group: ghostscan-private-android-build
@@ -127,6 +128,7 @@ jobs:
             -in build-output/ghostscan-private-bundle.tar.gz \
             -out build-output/ghostscan-private-bundle.p7m \
             -outform DER .github/ghostscan-release-public-cert.pem
+          openssl cms -cmsout -inform DER -in build-output/ghostscan-private-bundle.p7m -print > /dev/null
           sha256sum build-output/ghostscan-private-bundle.p7m > build-output/ghostscan-private-bundle.p7m.sha256
           echo "source_sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
 
@@ -171,6 +173,7 @@ jobs:
             -recip .github/ghostscan-release-public-cert.pem \
             -inkey "$RUNNER_TEMP/ghostscan-release-private-key.pem" \
             -out "$RUNNER_TEMP/ghostscan-private-bundle.tar.gz"
+          (cd encrypted && sha256sum -c ghostscan-private-bundle.p7m.sha256)
           mkdir -p release-output
           tar -tzf "$RUNNER_TEMP/ghostscan-private-bundle.tar.gz" | sort > "$RUNNER_TEMP/archive-files.txt"
           cat > "$RUNNER_TEMP/expected-files.txt" <<'EOF'
@@ -189,6 +192,8 @@ jobs:
             test ! -L "release-output/$file"
           done
           (cd release-output && sha256sum -c ghostscan-debug.apk.sha256)
+          PROVENANCE_SHA="$(jq -r .source_commit release-output/ghostscan-build-provenance.json)"
+          test "$PROVENANCE_SHA" = "$SOURCE_SHA"
 
       - name: Publish APK and evidence to private repository release
         shell: sh

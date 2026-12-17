@@ -1,0 +1,137 @@
+name: GHOSTSCAN private Android build broker
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ghostscan-private-android-build
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish-private:
+    name: Test and publish APK to the private source repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Verify private repository token is configured
+        shell: bash
+        env:
+          PRIVATE_REPO_TOKEN: ${{ secrets.GHOSTSCAN_PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${PRIVATE_REPO_TOKEN}" ]]; then
+            echo "::error::Configure repository secret GHOSTSCAN_PRIVATE_REPO_TOKEN before running this workflow."
+            exit 1
+          fi
+
+      - name: Checkout private GHOSTSCAN source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: OnlyClinton/CPX-RESIDENCE-BUILD
+          ref: feat/ghostscan-autonomous-triage-v1
+          token: ${{ secrets.GHOSTSCAN_PRIVATE_REPO_TOKEN }}
+          path: private-src
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
+        with:
+          gradle-version: "8.9"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+
+      - name: Install Android SDK components and licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          yes | sdkmanager --licenses
+          license_status=${PIPESTATUS[1]}
+          set -e
+          if [[ "$license_status" -ne 0 ]]; then
+            echo "::error::Android SDK license acceptance failed."
+            exit "$license_status"
+          fi
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Run unit tests and assemble debug APK
+        shell: bash
+        working-directory: private-src/05-GHOSTSUITE/GHOSTSCAN/android
+        run: |
+          set -euo pipefail
+          java -version
+          gradle --version
+          gradle --no-daemon --console=plain --warning-mode=all \
+            :app:testDebugUnitTest \
+            :app:assembleDebug
+
+      - name: Prepare private build evidence
+        id: evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          SOURCE_SHA="$(git -C private-src rev-parse HEAD)"
+          SOURCE_REF="feat/ghostscan-autonomous-triage-v1"
+          BUILD_TAG="ghostscan-build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          APK="private-src/05-GHOSTSUITE/GHOSTSCAN/android/app/build/outputs/apk/debug/app-debug.apk"
+          TEST_DIR="private-src/05-GHOSTSUITE/GHOSTSCAN/android/app/build/test-results/testDebugUnitTest"
+          test -s "$APK"
+          test -d "$TEST_DIR"
+          mkdir -p build-output
+          cp "$APK" build-output/ghostscan-debug.apk
+          (cd build-output && sha256sum ghostscan-debug.apk > ghostscan-debug.apk.sha256)
+          zip -qr build-output/ghostscan-unit-test-results.zip "$TEST_DIR"
+          cat > build-output/ghostscan-build-provenance.json <<EOF
+          {
+            "product": "GHOSTSCAN",
+            "source_repository": "OnlyClinton/CPX-RESIDENCE-BUILD",
+            "source_ref": "$SOURCE_REF",
+            "source_commit": "$SOURCE_SHA",
+            "jdk": "Temurin 17",
+            "gradle": "8.9",
+            "android_platform": "android-35",
+            "android_build_tools": "35.0.0",
+            "unit_tests": "passed",
+            "apk_sha256": "$(cut -d ' ' -f1 build-output/ghostscan-debug.apk.sha256)",
+            "broker_run": "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          }
+          EOF
+          cat > build-output/release-notes.md <<EOF
+          GHOSTSCAN Android debug build.
+
+          - Source commit: $SOURCE_SHA
+          - Source branch: $SOURCE_REF
+          - Unit tests: PASS
+          - APK SHA-256: $(cut -d ' ' -f1 build-output/ghostscan-debug.apk.sha256)
+          - Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          Source and release assets remain in the private CPX-RESIDENCE-BUILD repository.
+          EOF
+          echo "source_sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+          echo "build_tag=$BUILD_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Publish APK and evidence to private repository release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GHOSTSCAN_PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "${{ steps.evidence.outputs.build_tag }}" \
+            build-output/ghostscan-debug.apk \
+            build-output/ghostscan-debug.apk.sha256 \
+            build-output/ghostscan-unit-test-results.zip \
+            build-output/ghostscan-build-provenance.json \
+            --repo OnlyClinton/CPX-RESIDENCE-BUILD \
+            --title "GHOSTSCAN verified Android build ${{ steps.evidence.outputs.source_sha }}" \
+            --notes-file build-output/release-notes.md \
+            --prerelease \
+            --target "${{ steps.evidence.outputs.source_sha }}"
